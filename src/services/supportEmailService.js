@@ -917,10 +917,12 @@ Website: https://trizenventures.com
 };
 
 // Send custom email to clients
-export const sendCustomEmail = async (clientEmail, clientName, subject, message, isHtml = false) => {
+export const sendCustomEmail = async (clientEmail, clientName, subject, message, isHtml = false, attachments = []) => {
   try {
     const transporter = createTransporter();
-    
+    const personalizedMessage = message.replace(/\[Name\]/g, clientName);
+    const htmlLogo = attachments.find(attachment => attachment.cid === 'company-logo');
+
     const mailOptions = {
       from: {
         name: 'Trizen Ventures',
@@ -928,17 +930,38 @@ export const sendCustomEmail = async (clientEmail, clientName, subject, message,
       },
       to: clientEmail,
       subject: subject,
-      html: isHtml ? message.replace(/\[Name\]/g, clientName) : getSupportEmailTemplate('custom', {
-        clientName,
-        subject,
-        message
-      }),
-      text: isHtml ? message.replace(/<[^>]*>/g, '').replace(/\[Name\]/g, clientName) : message.replace(/\[Name\]/g, clientName),
+      text: isHtml
+        ? personalizedMessage.replace(/<[^>]*>/g, '')
+        : personalizedMessage,
       headers: {
         'X-Mailer': 'Trizen Ventures Support System',
         'X-Priority': '3',
       }
     };
+
+    if (isHtml) {
+      const logoHtml = htmlLogo
+        ? `<img src="cid:${htmlLogo.cid}" alt="Company logo">`
+        : '';
+      mailOptions.html = `${logoHtml}${personalizedMessage}`;
+    }
+
+    if (attachments.length > 0) {
+      mailOptions.attachments = attachments.map(attachment => {
+        const mailAttachment = {
+          filename: attachment.filename,
+          content: attachment.content,
+          encoding: attachment.encoding,
+          contentType: attachment.contentType
+        };
+
+        if (attachment.cid) {
+          mailAttachment.cid = attachment.cid;
+        }
+
+        return mailAttachment;
+      });
+    }
 
     const info = await transporter.sendMail(mailOptions);
     console.log(`✅ Custom email sent successfully to ${clientEmail}`);
@@ -970,6 +993,7 @@ export const sendBulkEmails = async (clients, subject, message, isHtml = false, 
     
     for (const client of clients) {
       try {
+        const personalizedMessage = message.replace(/\[Name\]/g, client.name);
         const mailOptions = {
           from: {
             name: 'Trizen Ventures',
@@ -977,17 +1001,18 @@ export const sendBulkEmails = async (clients, subject, message, isHtml = false, 
           },
           to: client.email,
           subject: subject,
-          html: isHtml ? message.replace(/\[Name\]/g, client.name) : getSupportEmailTemplate('custom', {
-            clientName: client.name,
-            subject,
-            message
-          }),
-          text: isHtml ? message.replace(/<[^>]*>/g, '').replace(/\[Name\]/g, client.name) : message.replace(/\[Name\]/g, client.name),
+          text: isHtml
+            ? personalizedMessage.replace(/<[^>]*>/g, '')
+            : personalizedMessage,
           headers: {
             'X-Mailer': 'Trizen Ventures Support System',
             'X-Priority': '3',
           }
         };
+
+        if (isHtml) {
+          mailOptions.html = personalizedMessage;
+        }
 
         // Add attachments if provided
         if (attachments && attachments.length > 0) {

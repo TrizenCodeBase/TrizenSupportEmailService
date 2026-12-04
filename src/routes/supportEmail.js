@@ -35,12 +35,21 @@ const welcomeEmailSchema = Joi.object({
   clientName: Joi.string().min(1).max(100).required()
 });
 
+const customEmailAttachmentSchema = Joi.object({
+  filename: Joi.string().required(),
+  content: Joi.string().required(),
+  encoding: Joi.string().optional().default('base64'),
+  contentType: Joi.string().optional().default('application/pdf'),
+  cid: Joi.string().optional()
+});
+
 const customEmailSchema = Joi.object({
   clientEmail: Joi.string().email().required(),
   clientName: Joi.string().min(1).max(100).required(),
   subject: Joi.string().min(1).max(200).required(),
   message: Joi.string().min(1).max(5000).required(),
-  isHtml: Joi.boolean().optional().default(false)
+  isHtml: Joi.boolean().optional().default(false),
+  attachments: Joi.array().items(customEmailAttachmentSchema).optional().default([])
 });
 
 const bulkEmailSchema = Joi.object({
@@ -235,10 +244,10 @@ router.post('/send-custom', async (req, res) => {
       });
     }
 
-    const { clientEmail, clientName, subject, message, isHtml } = value;
+    const { clientEmail, clientName, subject, message, isHtml, attachments } = value;
 
     // Send custom email
-    const result = await sendCustomEmail(clientEmail, clientName, subject, message, isHtml);
+    const result = await sendCustomEmail(clientEmail, clientName, subject, message, isHtml, attachments);
     
     res.json({
       success: true,
