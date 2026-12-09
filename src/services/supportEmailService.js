@@ -1,7 +1,13 @@
 import nodemailer from 'nodemailer';
 
+let sharedTransporter;
+
 // Create reusable transporter object using SMTP transport for support@trizenventures.com
 const createTransporter = () => {
+  if (sharedTransporter) {
+    return sharedTransporter;
+  }
+
   const emailConfig = {
     host: process.env.SMTP_HOST || 'smtp.gmail.com',
     port: parseInt(process.env.SMTP_PORT) || 587,
@@ -12,10 +18,10 @@ const createTransporter = () => {
     },
     // Professional configurations
     pool: true,
-    maxConnections: 5,
+    maxConnections: 1,
     maxMessages: 100,
     rateDelta: 1000, // 1 second
-    rateLimit: 10, // 10 emails per second max
+    rateLimit: 1,
   };
 
   // Add specific configurations for different providers
@@ -26,7 +32,26 @@ const createTransporter = () => {
     };
   }
 
-  return nodemailer.createTransport(emailConfig);
+  sharedTransporter = nodemailer.createTransport(emailConfig);
+  return sharedTransporter;
+};
+
+const sendMailWithThrottleRetry = async (transporter, mailOptions) => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await transporter.sendMail(mailOptions);
+    } catch (error) {
+      const errorText = `${error.message || ''} ${error.response || ''}`;
+      const isConcurrentConnectionLimit = error.responseCode === 432 ||
+        /\b432\s+4\.3\.2\b/i.test(errorText);
+
+      if (!isConcurrentConnectionLimit || attempt >= 2) {
+        throw error;
+      }
+
+      await new Promise(resolve => setTimeout(resolve, 2000 * (2 ** attempt)));
+    }
+  }
 };
 
 // Professional email templates for support emails
@@ -963,7 +988,7 @@ export const sendCustomEmail = async (clientEmail, clientName, subject, message,
       });
     }
 
-    const info = await transporter.sendMail(mailOptions);
+    const info = await sendMailWithThrottleRetry(transporter, mailOptions);
     console.log(`✅ Custom email sent successfully to ${clientEmail}`);
     console.log('Message ID:', info.messageId);
     
@@ -1056,7 +1081,7 @@ export const sendBulkEmails = async (clients, subject, message, isHtml = false, 
           });
         }
 
-        const info = await transporter.sendMail(mailOptions);
+        const info = await sendMailWithThrottleRetry(transporter, mailOptions);
         results.push({
           email: client.email,
           success: true,
