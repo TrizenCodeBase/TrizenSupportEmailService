@@ -112,7 +112,15 @@ ALLOWED_ORIGINS=http://localhost:3000,https://wbc.trizenventures.com
 # Rate Limiting
 RATE_LIMIT_WINDOW_MS=900000
 RATE_LIMIT_MAX_REQUESTS=100
+CAMPAIGN_RATE_LIMIT_WINDOW_MS=1000
+CAMPAIGN_RATE_LIMIT_MAX_REQUESTS=1
+EMAIL_SEND_DELAY_MS=2000
+EMAIL_SEND_MAX_RETRIES=3
+EMAIL_SEND_BACKOFF_BASE_MS=1000
+EMAIL_SEND_BACKOFF_MAX_MS=60000
 ```
+
+`EMAIL_SEND_DELAY_MS` spaces sequential messages in bulk sends. SMTP rate-limit responses are retried up to `EMAIL_SEND_MAX_RETRIES`; a final rate-limit response is returned as HTTP 429 with `Retry-After`, leaving the current and later recipients pending. Campaign-specific manual send requests use the separate campaign limiter, while the general API limiter remains enabled for other requests.
 
 ## 📚 API Endpoints
 
@@ -331,4 +339,3 @@ For support and questions:
 - Create an issue in the repository
 - Contact the development team
 - Check the API documentation at `/api/health`
-

@@ -13,6 +13,29 @@ import {
 
 const router = express.Router();
 
+const getRateLimitResponse = (error, campaignId) => {
+  const retryAfterSeconds = Number(error.retryAfterSeconds) || 1;
+  const providerStatus = error.responseCode || error.statusCode || error.status || 429;
+  console.warn('Email provider rate limit exhausted', {
+    campaignId,
+    providerStatus,
+    retryCount: error.retryCount || 0,
+    retryAfterSeconds,
+  });
+  return {
+    retryAfterSeconds,
+    body: {
+      success: false,
+      errorCode: 'EMAIL_RATE_LIMITED',
+      error: 'The email provider is rate limiting requests. Retry after the indicated delay.',
+      campaignId,
+      providerStatus,
+      retryCount: error.retryCount || 0,
+      retryAfterSeconds,
+    },
+  };
+};
+
 // Validation schemas
 const applicationConfirmationSchema = Joi.object({
   applicantEmail: Joi.string().email().required(),
@@ -233,6 +256,7 @@ router.post('/send-welcome', async (req, res) => {
 
 // Send custom email endpoint
 router.post('/send-custom', async (req, res) => {
+  const campaignId = req.get('X-Campaign-ID') || null;
   try {
     // Validate input
     const { error, value } = customEmailSchema.validate(req.body);
@@ -247,7 +271,20 @@ router.post('/send-custom', async (req, res) => {
     const { clientEmail, clientName, subject, message, isHtml, attachments } = value;
 
     // Send custom email
-    const result = await sendCustomEmail(clientEmail, clientName, subject, message, isHtml, attachments);
+    const result = await sendCustomEmail(
+      clientEmail,
+      clientName,
+      subject,
+      message,
+      isHtml,
+      attachments,
+      campaignId,
+    );
+    console.info('Campaign email provider response accepted', {
+      campaignId,
+      providerStatus: result.providerStatus,
+      httpStatus: 200,
+    });
     
     res.json({
       success: true,
@@ -256,7 +293,16 @@ router.post('/send-custom', async (req, res) => {
     });
 
   } catch (error) {
-    console.error('Send custom email error:', error);
+    if (error.isRateLimited) {
+      const rateLimit = getRateLimitResponse(error, campaignId);
+      res.set('Retry-After', String(rateLimit.retryAfterSeconds));
+      return res.status(429).json(rateLimit.body);
+    }
+    console.error('Send custom email error:', {
+      campaignId,
+      providerStatus: error.responseCode || error.statusCode || error.status || null,
+      errorCode: error.code || null,
+    });
     res.status(500).json({
       success: false,
       message: 'Failed to send custom email',
@@ -267,6 +313,7 @@ router.post('/send-custom', async (req, res) => {
 
 // Send bulk emails endpoint
 router.post('/send-bulk', async (req, res) => {
+  const campaignId = req.get('X-Campaign-ID') || null;
   try {
     // Validate input
     const { error, value } = bulkEmailSchema.validate(req.body);
@@ -281,8 +328,34 @@ router.post('/send-bulk', async (req, res) => {
     const { clients, subject, message, isHtml, attachments } = value;
 
     // Send bulk emails with attachments
-    const result = await sendBulkEmails(clients, subject, message, isHtml, attachments);
-    
+    const result = await sendBulkEmails(clients, subject, message, isHtml, attachments, campaignId);
+    if (result.rateLimited) {
+      const retryAfterSeconds = result.retryAfterSeconds || 1;
+      console.warn('Bulk email campaign paused by provider rate limit', {
+        campaignId,
+        providerStatus: result.results.find(item => item.providerStatus)?.providerStatus || 429,
+        retryCount: result.retryCount,
+        retryAfterSeconds,
+      });
+      res.set('Retry-After', String(retryAfterSeconds));
+      return res.status(429).json({
+        success: false,
+        errorCode: 'EMAIL_RATE_LIMITED',
+        error: 'The email provider is rate limiting requests. Pending recipients can be retried after the indicated delay.',
+        campaignId,
+        providerStatus: result.results.find(item => item.providerStatus)?.providerStatus || 429,
+        retryCount: result.retryCount,
+        retryAfterSeconds,
+        data: result,
+      });
+    }
+
+    console.info('Bulk campaign email provider responses received', {
+      campaignId,
+      providerStatus: result.results.find(item => item.providerStatus)?.providerStatus || null,
+      sentCount: result.totalSent,
+      failedCount: result.totalFailed,
+    });
     res.json({
       success: true,
       message: `Bulk emails sent successfully. Sent: ${result.totalSent}, Failed: ${result.totalFailed}`,
@@ -290,7 +363,11 @@ router.post('/send-bulk', async (req, res) => {
     });
 
   } catch (error) {
-    console.error('Send bulk emails error:', error);
+    console.error('Send bulk emails error:', {
+      campaignId,
+      providerStatus: error.responseCode || error.statusCode || error.status || null,
+      errorCode: error.code || null,
+    });
     res.status(500).json({
       success: false,
       message: 'Failed to send bulk emails',

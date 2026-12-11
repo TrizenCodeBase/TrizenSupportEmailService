@@ -8,6 +8,7 @@
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
     "test": "node src/test.js",
+    "test:rate-limits": "node --test src/services/supportEmailService.test.js",
     "test:support": "node src/test-support.js",
     "test:attachments": "node src/test-attachments.js",
     "build": "echo 'No build step required for Node.js service'",
@@ -44,4 +45,3 @@
     "node": ">=18.0.0"
   }
 }
-

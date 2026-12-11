@@ -36,20 +36,78 @@ const createTransporter = () => {
   return sharedTransporter;
 };
 
-const sendMailWithThrottleRetry = async (transporter, mailOptions) => {
+const getPositiveInteger = (value, fallback) => {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+};
+
+const SEND_DELAY_MS = getPositiveInteger(process.env.EMAIL_SEND_DELAY_MS, 2000);
+const MAX_SEND_RETRIES = getPositiveInteger(process.env.EMAIL_SEND_MAX_RETRIES, 3);
+const BACKOFF_BASE_MS = getPositiveInteger(process.env.EMAIL_SEND_BACKOFF_BASE_MS, 1000);
+const BACKOFF_MAX_MS = getPositiveInteger(process.env.EMAIL_SEND_BACKOFF_MAX_MS, 60000);
+
+export const parseRetryAfterMs = (value, now = Date.now()) => {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const timestamp = Date.parse(value);
+  return Number.isNaN(timestamp) ? null : Math.max(0, timestamp - now);
+};
+
+export const isRateLimitError = error => {
+  const providerResponse = `${error.response || ''} ${error.message || ''}`;
+  return error.statusCode === 429
+    || error.status === 429
+    || error.responseCode === 429
+    || error.responseCode === 421
+    || error.responseCode === 432
+    || /\b429\b|too many requests|rate.?limit|4\.7\.0|432\s+4\.3\.2/i.test(providerResponse);
+};
+
+const getRetryDelayMs = (error, attempt) => {
+  const retryAfter = error.retryAfter ?? error.retryAfterSeconds ?? error.headers?.['retry-after'];
+  if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0) {
+    return retryAfter * 1000;
+  }
+  const parsedRetryAfter = parseRetryAfterMs(String(retryAfter || ''));
+  if (parsedRetryAfter !== null) return parsedRetryAfter;
+  const responseRetryAfter = String(error.response || '').match(/retry[- ]after\s*[:=]?\s*(\d+)/i);
+  if (responseRetryAfter) return Number(responseRetryAfter[1]) * 1000;
+  return Math.min(BACKOFF_BASE_MS * (2 ** attempt), BACKOFF_MAX_MS);
+};
+
+const getProviderStatus = info => {
+  const status = String(info.response || '').match(/^(\d{3})\b/);
+  return status ? Number(status[1]) : null;
+};
+
+const providerAccepted = (info, email) => Array.isArray(info.accepted)
+  && info.accepted.some(accepted => String(accepted).toLowerCase() === email.toLowerCase());
+
+const sendMailWithThrottleRetry = async (transporter, mailOptions, campaignId) => {
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await transporter.sendMail(mailOptions);
     } catch (error) {
-      const errorText = `${error.message || ''} ${error.response || ''}`;
-      const isConcurrentConnectionLimit = error.responseCode === 432 ||
-        /\b432\s+4\.3\.2\b/i.test(errorText);
-
-      if (!isConcurrentConnectionLimit || attempt >= 2) {
+      if (!isRateLimitError(error)) {
         throw error;
       }
 
-      await new Promise(resolve => setTimeout(resolve, 2000 * (2 ** attempt)));
+      const retryAfterMs = getRetryDelayMs(error, attempt);
+      if (attempt >= MAX_SEND_RETRIES) {
+        error.isRateLimited = true;
+        error.retryCount = attempt;
+        error.retryAfterSeconds = Math.ceil(retryAfterMs / 1000);
+        throw error;
+      }
+
+      console.warn('Email provider rate limited a send; retrying', {
+        campaignId,
+        providerStatus: error.responseCode || error.statusCode || error.status || null,
+        retryCount: attempt + 1,
+        retryAfterSeconds: Math.ceil(retryAfterMs / 1000),
+      });
+      await new Promise(resolve => setTimeout(resolve, retryAfterMs));
     }
   }
 };
@@ -942,7 +1000,15 @@ Website: https://trizenventures.com
 };
 
 // Send custom email to clients
-export const sendCustomEmail = async (clientEmail, clientName, subject, message, isHtml = false, attachments = []) => {
+export const sendCustomEmail = async (
+  clientEmail,
+  clientName,
+  subject,
+  message,
+  isHtml = false,
+  attachments = [],
+  campaignId,
+) => {
   try {
     const transporter = createTransporter();
     const personalizedMessage = message.replace(/\[Name\]/g, clientName);
@@ -988,35 +1054,47 @@ export const sendCustomEmail = async (clientEmail, clientName, subject, message,
       });
     }
 
-    const info = await sendMailWithThrottleRetry(transporter, mailOptions);
-    console.log(`✅ Custom email sent successfully to ${clientEmail}`);
-    console.log('Message ID:', info.messageId);
+    const info = await sendMailWithThrottleRetry(transporter, mailOptions, campaignId);
+    if (!providerAccepted(info, clientEmail)) {
+      throw new Error('SMTP server did not confirm acceptance for this recipient.');
+    }
+    console.info('Custom email accepted by provider', {
+      campaignId,
+      providerStatus: getProviderStatus(info),
+    });
     
     return { 
       success: true, 
       messageId: info.messageId,
+      providerStatus: getProviderStatus(info),
       timestamp: new Date().toISOString()
     };
   } catch (error) {
-    console.error('❌ Error sending custom email:', error);
-    
-    if (error.code === 'EAUTH') {
-      console.error('Authentication failed. Check SMTP credentials.');
-    } else if (error.code === 'ECONNECTION') {
-      console.error('Connection failed. Check SMTP host and port.');
-    }
-    
-    throw new Error(`Failed to send custom email: ${error.message}`);
+    console.error('Custom email send failed', {
+      campaignId,
+      providerStatus: error.responseCode || error.statusCode || error.status || null,
+      errorCode: error.code || null,
+      retryCount: error.retryCount || 0,
+    });
+    throw error;
   }
 };
 
 // Send bulk emails to multiple clients with optional attachments
-export const sendBulkEmails = async (clients, subject, message, isHtml = false, attachments = []) => {
+export const sendBulkEmails = async (
+  clients,
+  subject,
+  message,
+  isHtml = false,
+  attachments = [],
+  campaignId,
+) => {
   try {
     const transporter = createTransporter();
     const results = [];
     
-    for (const client of clients) {
+    for (let index = 0; index < clients.length; index += 1) {
+      const client = clients[index];
       try {
         const personalizedMessage = message.replace(/\[Name\]/g, client.name);
         const mailOptions = {
@@ -1081,37 +1159,76 @@ export const sendBulkEmails = async (clients, subject, message, isHtml = false, 
           });
         }
 
-        const info = await sendMailWithThrottleRetry(transporter, mailOptions);
+        const info = await sendMailWithThrottleRetry(transporter, mailOptions, campaignId);
+        if (!providerAccepted(info, client.email)) {
+          throw new Error('SMTP server did not confirm acceptance for this recipient.');
+        }
         results.push({
           email: client.email,
           success: true,
-          messageId: info.messageId
+          status: 'sent',
+          messageId: info.messageId,
+          providerStatus: getProviderStatus(info),
         });
-        
-        console.log(`✅ Bulk email with attachments sent successfully to ${client.email}`);
-        
-        // Rate limiting - wait 1 second between emails
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        
       } catch (error) {
-        console.error(`❌ Failed to send email to ${client.email}:`, error);
+        const rateLimited = Boolean(error.isRateLimited) || isRateLimitError(error);
+        console.error('Bulk email recipient send failed', {
+          campaignId,
+          providerStatus: error.responseCode || error.statusCode || error.status || null,
+          errorCode: error.code || null,
+          retryCount: error.retryCount || 0,
+        });
         results.push({
           email: client.email,
           success: false,
-          error: error.message
+          status: rateLimited ? 'pending' : 'failed',
+          error: rateLimited ? 'Provider rate limit reached; recipient is pending retry.' : error.message,
+          ...(rateLimited ? {
+            retryAfterSeconds: error.retryAfterSeconds || Math.ceil(
+              Math.min(BACKOFF_BASE_MS * (2 ** MAX_SEND_RETRIES), BACKOFF_MAX_MS) / 1000,
+            ),
+            providerStatus: error.responseCode || error.statusCode || error.status || 429,
+            retryCount: error.retryCount || 0,
+          } : {}),
         });
+
+        if (rateLimited) {
+          for (const pendingClient of clients.slice(index + 1)) {
+            results.push({
+              email: pendingClient.email,
+              success: false,
+              status: 'pending',
+              error: 'Not attempted because the provider is rate limiting.',
+            });
+          }
+          break;
+        }
+      }
+
+      if (index < clients.length - 1) {
+        await new Promise(resolve => setTimeout(resolve, SEND_DELAY_MS));
       }
     }
-    
+
+    const rateLimited = results.some(result => result.status === 'pending');
     return {
-      success: true,
+      success: !rateLimited,
+      rateLimited,
+      campaignId,
       results,
       totalSent: results.filter(r => r.success).length,
-      totalFailed: results.filter(r => !r.success).length,
+      totalFailed: results.filter(r => r.status === 'failed').length,
+      totalPending: results.filter(r => r.status === 'pending').length,
+      retryAfterSeconds: results.find(r => r.retryAfterSeconds)?.retryAfterSeconds || null,
+      retryCount: results.find(r => r.retryCount)?.retryCount || 0,
       timestamp: new Date().toISOString()
     };
   } catch (error) {
-    console.error('❌ Error in bulk email sending:', error);
+    console.error('Bulk email campaign failed before completion', {
+      campaignId,
+      providerStatus: error.responseCode || error.statusCode || error.status || null,
+      errorCode: error.code || null,
+    });
     throw new Error(`Failed to send bulk emails: ${error.message}`);
   }
 };

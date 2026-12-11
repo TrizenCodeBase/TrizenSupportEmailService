@@ -53,7 +53,7 @@ const corsOptions = {
     }
   },
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Origin', 'X-Requested-With', 'Content-Type', 'Accept', 'Authorization', 'X-API-Key'],
+  allowedHeaders: ['Origin', 'X-Requested-With', 'Content-Type', 'Accept', 'Authorization', 'X-API-Key', 'X-Campaign-ID'],
   credentials: true
 };
 
@@ -61,11 +61,39 @@ app.use(cors(corsOptions));
 
 // Rate limiting
 const limiter = rateLimit({
-  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000, // 15 minutes
-  max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS) || 100, // limit each IP to 100 requests per windowMs
-  message: {
-    success: false,
-    error: 'Too many requests from this IP, please try again later.'
+  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
+  max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS, 10) || 100,
+  skip: req => req.path === '/api/support/send-custom' && Boolean(req.get('X-Campaign-ID')),
+  handler: (req, res) => {
+    const retryAfterSeconds = Math.ceil((parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000) / 1000);
+    res.set('Retry-After', String(retryAfterSeconds));
+    res.status(429).json({
+      success: false,
+      errorCode: 'API_RATE_LIMITED',
+      error: 'Too many requests from this IP. Retry after the indicated delay.',
+      campaignId: req.get('X-Campaign-ID') || null,
+      retryAfterSeconds,
+    });
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const campaignSendWindowMs = parseInt(process.env.CAMPAIGN_RATE_LIMIT_WINDOW_MS, 10) || 1000;
+const campaignSendLimiter = rateLimit({
+  windowMs: campaignSendWindowMs,
+  max: parseInt(process.env.CAMPAIGN_RATE_LIMIT_MAX_REQUESTS, 10) || 1,
+  skip: req => !req.get('X-Campaign-ID'),
+  handler: (req, res) => {
+    const retryAfterSeconds = Math.ceil(campaignSendWindowMs / 1000);
+    res.set('Retry-After', String(retryAfterSeconds));
+    res.status(429).json({
+      success: false,
+      errorCode: 'CAMPAIGN_RATE_LIMITED',
+      error: 'Campaign send rate limit reached. Retry after the indicated delay.',
+      campaignId: req.get('X-Campaign-ID') || null,
+      retryAfterSeconds,
+    });
   },
   standardHeaders: true,
   legacyHeaders: false,
@@ -95,14 +123,6 @@ const apiKeyMiddleware = (req, res, next) => {
     return next();
   }
   
-  // Debug logging (only in development)
-  if (process.env.NODE_ENV === 'development') {
-    console.log('🔑 API Key Check:');
-    console.log('  Received API Key:', apiKey ? apiKey.substring(0, 10) + '...' : 'NOT PROVIDED');
-    console.log('  Expected API Key:', process.env.API_KEY ? process.env.API_KEY.substring(0, 10) + '...' : 'NOT SET');
-    console.log('  Keys match:', apiKey === process.env.API_KEY);
-  }
-  
   // Check for API key or Bearer token
   if (apiKey === process.env.API_KEY || (authHeader && authHeader.startsWith('Bearer '))) {
     return next();
@@ -121,6 +141,8 @@ app.use((req, res, next) => {
   }
   return apiKeyMiddleware(req, res, next);
 });
+
+app.use('/api/support/send-custom', campaignSendLimiter);
 
 // Routes
 app.use('/api/email', emailRoutes);
@@ -183,4 +205,3 @@ server.listen(PORT, () => {
 });
 
 export default app;
-
